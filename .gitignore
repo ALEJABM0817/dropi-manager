@@ -24,3 +24,7 @@ frontend/dist/
 
 # Scratch folders for Artifact mockups etc. — not part of the app
 .mockup_scratch/
+
+# Local Claude memory/context left behind after moving this project between machines
+# via pendrive (see CLAUDE.md) — not application code, not meant to be shared on GitHub.
+contexto-claude/

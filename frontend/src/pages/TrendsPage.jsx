@@ -180,7 +180,7 @@ function TrendChart({ series, periods }) {
           <tbody>
             {top.map((item, i) => (
               <tr key={item.key} style={{ background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
-                <td style={{ padding: '8px 10px', fontSize: 13, fontWeight: 600, color: '#1e293b', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <td title={item.label} style={{ padding: '8px 10px', fontSize: 13, fontWeight: 600, color: '#1e293b', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {item.label}
                 </td>
                 {item.by_period.map(bp => {

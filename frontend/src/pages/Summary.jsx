@@ -316,8 +316,16 @@ const s = {
   noData: { textAlign: 'center', padding: 48, color: COLOR.textMuted, fontSize: 14 },
 };
 
+const PLATFORM_TABS = [
+  { value: 'all', label: 'Todo' },
+  { value: 'dropi', label: 'Dropi' },
+  { value: 'mastershop', label: 'Mastershop' },
+];
+
 export default function Summary() {
   const [period, setPeriod]         = useState(null);
+  const [platform, setPlatform]     = useState('all');
+  const [platformsLoaded, setPlatformsLoaded] = useState({ orders: {}, product_orders: {} });
   const [summary, setSummary]       = useState(null);
   const [incomes, setIncomes]       = useState([]);
   const [adInvestments, setAdInvestments] = useState([]);
@@ -344,17 +352,19 @@ export default function Summary() {
     });
   }, []);
 
-  const load = useCallback(async (p) => {
+  const load = useCallback(async (p, plat) => {
     if (!p?.period_id) return;
-    const [sumRes, incRes, adRes, expRes, mcRes, carrierRes, campaignsRes, prodRes] = await Promise.all([
-      api.get('/orders/summary',        { params: { period_id: p.period_id, store_id: p.store_id } }),
+    const platformParam = plat && plat !== 'all' ? plat : undefined;
+    const [sumRes, incRes, adRes, expRes, mcRes, carrierRes, campaignsRes, prodRes, platformsRes] = await Promise.all([
+      api.get('/orders/summary',        { params: { period_id: p.period_id, store_id: p.store_id, platform: platformParam } }),
       api.get('/income',                { params: { period_id: p.period_id, store_id: p.store_id } }),
       api.get('/ad-accounts/investments',{ params: { period_id: p.period_id, store_id: p.store_id } }),
       api.get('/expenses',              { params: { period_id: p.period_id, store_id: p.store_id } }),
       api.get('/manual-counts',         { params: { period_id: p.period_id, store_id: p.store_id } }),
-      api.get('/orders/by-carrier',     { params: { period_id: p.period_id, store_id: p.store_id } }),
+      api.get('/orders/by-carrier',     { params: { period_id: p.period_id, store_id: p.store_id, platform: platformParam } }),
       api.get('/ad-campaigns',          { params: { period_id: p.period_id, store_id: p.store_id } }),
-      api.get('/product-orders/summary',{ params: { period_id: p.period_id, store_id: p.store_id } }),
+      api.get('/product-orders/summary',{ params: { period_id: p.period_id, store_id: p.store_id, platform: platformParam } }),
+      api.get('/orders/platforms',      { params: { period_id: p.period_id, store_id: p.store_id } }),
     ]);
     setSummary(sumRes.data);
     setIncomes(incRes.data);
@@ -366,9 +376,10 @@ export default function Summary() {
     setManualCounts(mcRes.data);
     setByCarrier(carrierRes.data.carriers || []);
     setProductLines(prodRes.data.products || []);
+    setPlatformsLoaded(platformsRes.data || { orders: {}, product_orders: {} });
   }, []);
 
-  useEffect(() => { if (period) load(period); }, [period]);
+  useEffect(() => { if (period) load(period, platform); }, [period, platform]);
 
   // ── Save helpers ────────────────────────────────────────────────────────────
   async function saveIncome(categoryId, amount) {
@@ -443,6 +454,12 @@ export default function Summary() {
   }
 
   // ── Calculations ────────────────────────────────────────────────────────────
+  // Otros ingresos/gastos/pauta son de TODA la tienda, no se dividen por plataforma — no
+  // tiene sentido restarlos al mirar solo Dropi o solo Mastershop (se estarían restando
+  // completos en cada pestaña, dando negativo en ambas). Ese cierre financiero completo
+  // solo se muestra en la vista "Todo"; las pestañas por plataforma muestran la ganancia
+  // bruta de sus propios pedidos (lo único que sí es exclusivo de cada una).
+  const isCombinedView   = platform === 'all';
   const entregado        = summary?.entregado?.total || 0;
   const entregadoCount   = summary?.entregado?.count || 0;
   const devolucion       = summary?.devolucion?.total || 0;
@@ -576,8 +593,18 @@ export default function Summary() {
   function exportPDF() {
     const periodLabel = `${MONTHS[period.month - 1]} ${period.year}`;
     // style: 'section' (bold header), 'total' (bold, colored), 'sub' (indented detail), 'normal'
-    const rows = [
-      { cells: ['Entregado Dropi', fmt(entregado)], style: 'section' },
+    // Fuera de la vista "Todo" (pestaña Dropi o Mastershop sola) el cierre financiero completo
+    // no aplica — otros ingresos/pauta/gastos son de toda la tienda, no de una plataforma — así
+    // que el PDF solo trae la ganancia bruta de los pedidos de esa plataforma.
+    const rows = !isCombinedView ? [
+      { cells: ['Entregado', fmt(entregado)], style: 'section' },
+      { cells: ['Devoluciones' + (includeEnProceso ? ' + En proceso' : ''), `(${fmt(devolucionTotal)})`], style: 'section' },
+      { cells: ['Devoluciones confirmadas', fmt(devolucion)], style: 'sub' },
+      ...(includeEnProceso ? [{ cells: ['En proceso (estimado)', fmt(enProcesoCosto)], style: 'sub' }] : []),
+      { cells: ['GANANCIA BRUTA DE PEDIDOS', fmt(entregado - devolucionTotal)], style: 'total' },
+      { cells: ['Otros ingresos, publicidad y gastos', 'solo en la vista "Todo" (no se dividen por plataforma)'], style: 'sub' },
+    ] : [
+      { cells: ['Entregado', fmt(entregado)], style: 'section' },
       { cells: ['Otros ingresos', fmt(totalIncome)], style: 'section' },
       ...incomes.filter(i => i.amount > 0).map(i => ({ cells: [i.name, fmt(i.amount)], style: 'sub' })),
       { cells: ['Devoluciones' + (includeEnProceso ? ' + En proceso' : ''), `(${fmt(devolucionTotal)})`], style: 'section' },
@@ -595,7 +622,7 @@ export default function Summary() {
       { cells: [`Valor DIAN (${dianPct}%)`, `(${fmt(valorDian)})`], style: 'normal' },
       { cells: ['TOTAL SIN DIAN', fmt(totalSinDian)], style: 'total' },
     ];
-    if (showLineas) {
+    if (isCombinedView && showLineas) {
       for (const key of ['HOMBRE', 'DAMA']) {
         const r = lineaResultado(key);
         rows.push({ cells: [`Zindra ${key === 'DAMA' ? 'Dama' : 'Hombre'}`, `${r.total} despachados (${(r.share * 100).toFixed(1)}%)`], style: 'section' });
@@ -615,7 +642,8 @@ export default function Summary() {
     doc.text('Cierre de Mes', 14, 18);
     doc.setFontSize(11);
     doc.setTextColor(100);
-    doc.text(`${period.store_name} — ${periodLabel}`, 14, 25);
+    const platformSuffix = isCombinedView ? '' : ` — ${PLATFORM_TABS.find(t => t.value === platform)?.label}`;
+    doc.text(`${period.store_name} — ${periodLabel}${platformSuffix}`, 14, 25);
 
     autoTable(doc, {
       startY: 32,
@@ -657,6 +685,25 @@ export default function Summary() {
       </div>
 
       <PeriodSelector value={period} onChange={setPeriod} />
+
+      {period && ((platformsLoaded.orders?.mastershop || 0) > 0 || (platformsLoaded.product_orders?.mastershop || 0) > 0) && (
+        <div style={{ display: 'flex', gap: 8, marginBottom: 18 }}>
+          {PLATFORM_TABS.map(t => (
+            <button
+              key={t.value}
+              onClick={() => setPlatform(t.value)}
+              style={{
+                padding: '7px 16px', borderRadius: RADIUS.control, fontSize: 13, fontWeight: 700,
+                cursor: 'pointer', border: platform === t.value ? `1.5px solid ${COLOR.accent}` : `1.5px solid ${COLOR.border}`,
+                background: platform === t.value ? COLOR.accentBg : '#fff',
+                color: platform === t.value ? COLOR.accent : COLOR.textMuted,
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       {!period && <div style={s.noData}>Selecciona una tienda y período para comenzar</div>}
 
@@ -969,14 +1016,16 @@ export default function Summary() {
             </div>
           )}
 
+          {isCombinedView ? (
+          <>
           {/* ═══ SECCIÓN 3: CIERRE FINANCIERO ═══ */}
           <div style={s.table}>
             <div style={s.tableTitle}>Cierre Mensual · {period.store_name}</div>
 
-            {/* ENTREGADO DROPI */}
+            {/* ENTREGADO */}
             <div style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', borderBottom: '1px solid #f8fafc' }}>
               <span style={{ fontSize: 13, color: '#64748b' }}>
-                Entregado Dropi
+                Entregado
                 <span style={{ marginLeft: 6, fontSize: 11, background: '#f0fdf4', color: '#16a34a', padding: '1px 6px', borderRadius: 8 }}>del excel</span>
               </span>
               <span style={{ fontWeight: 600, color: '#22c55e', fontSize: 13 }}>{fmt(entregado)}</span>
@@ -1236,6 +1285,34 @@ export default function Summary() {
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          )}
+          </>
+          ) : (
+            <div style={s.table}>
+              <div style={s.tableTitle}>Cierre Mensual · {period.store_name}</div>
+              <div style={{ fontSize: 12, color: '#94a3b8', background: '#f8fafc', borderRadius: 8, padding: '8px 12px', marginBottom: 14 }}>
+                Otros ingresos, publicidad y otros gastos son de toda la tienda y no se dividen por plataforma —
+                selecciona <strong>Todo</strong> arriba para ver el cierre financiero completo con esos números.
+                Aquí abajo solo la ganancia que sí es exclusiva de los pedidos de {PLATFORM_TABS.find(t => t.value === platform)?.label}.
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', borderBottom: '1px solid #f8fafc' }}>
+                <span style={{ fontSize: 13, color: '#64748b' }}>
+                  Entregado
+                  <span style={{ marginLeft: 6, fontSize: 11, background: '#f0fdf4', color: '#16a34a', padding: '1px 6px', borderRadius: 8 }}>del excel</span>
+                </span>
+                <span style={{ fontWeight: 600, color: '#22c55e', fontSize: 13 }}>{fmt(entregado)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', borderBottom: '1px solid #f8fafc' }}>
+                <span style={{ fontSize: 13, color: '#64748b' }}>
+                  Devoluciones{includeEnProceso ? ' + En proceso' : ''}
+                </span>
+                <span style={{ fontWeight: 600, color: '#ef4444', fontSize: 13 }}>({fmt(devolucionTotal)})</span>
+              </div>
+              <div style={{ ...s.totalRow, fontSize: 15 }}>
+                <span>Ganancia bruta de pedidos</span>
+                <span style={{ color: (entregado - devolucionTotal) >= 0 ? '#22c55e' : '#ef4444' }}>{fmt(entregado - devolucionTotal)}</span>
               </div>
             </div>
           )}

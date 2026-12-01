@@ -4,9 +4,9 @@ Este archivo lo lee Claude Code automáticamente al abrir esta carpeta. Si eres 
 
 ## De qué va
 
-App interna para la operación de dropshipping del usuario (tiendas **Centrohogar** y **Zindra**, venta contra entrega en Colombia vía Dropi). Centraliza:
+App interna para la operación de dropshipping del usuario (tiendas **Centrohogar** y **Zindra**, venta contra entrega en Colombia). Centraliza pedidos de **dos plataformas** (Dropi y Mastershop) y:
 
-- **Pedidos de Dropi**: sube el export de Dropi (Excel), lo procesa y guarda en SQLite.
+- **Pedidos**: sube el export de Dropi o de Mastershop (Excel), lo procesa y guarda en SQLite. Cada plataforma tiene su propia carga independiente para el mismo período/tienda — subir Mastershop nunca borra ni mezcla los datos de Dropi, y viceversa (columna `platform` en `orders`/`product_orders`).
 - **Públicos de Meta Ads**: a partir de esos pedidos ya cargados, genera listas de clientes para *Público personalizado* de Meta (alto/bajo valor, en riesgo, desinteresados, exclusión). Esto reemplaza a una app hermana más vieja (`dropi-meta-audiences`) — la lógica ya está portada a `backend/meta_audiences.py`, **no hace falta la otra carpeta ni copiarla**.
 - **Finanzas**: gastos, ingresos, inversión publicitaria por cuenta/periodo, tasas DIAN, proyección de utilidad.
 - **Multi-tienda**: cada tienda tiene su propio nivel de precios/ticket; no mezclar sin revisar `backend/main.py`.
@@ -38,6 +38,16 @@ Arrancar todo: doble clic en `start.bat` (o `./start.bat` desde la raíz) — le
 - Valor = utilidad neta (ganancia menos costo de devolución de flete).
 - Trampas del export de Dropi: `VALOR FACTURADO` es el **flete**, no la venta; la venta real está en `VALOR DE COMPRA EN PRODUCTOS`. Teléfonos vienen a 10 dígitos (hay que anteponer `57`). Ciudades tipo `ARMENIA (Q)` hay que limpiarles el sufijo.
 - Meta: nombre de público máx. 50 caracteres, descripción máx. 100. La etiqueta de público **no se puede poner por API** en listas de clientes — hay que subirla a mano en Ads Manager.
+
+## Mastershop (segunda plataforma, además de Dropi)
+
+Se agregó en 2026-12 para que la misma tienda pueda traer pedidos de Dropi y de Mastershop a la vez, siempre bajo las mismas reglas de arriba (alto/bajo valor, exclusión, etc.):
+
+- **Dos archivos por carga, igual que Dropi**: "Órdenes (todas)" → `/api/orders/upload` y "Órdenes por Producto (con SKU)" → `/api/product-orders/upload`, ambos con `platform=mastershop` en el form. El selector Dropi/Mastershop vive en la página de Carga (`Upload.jsx`).
+- **Mastershop no trae `GANANCIA` precalculada** (a diferencia de Dropi) — `compute_mastershop_financials()` en `main.py` la calcula desde las columnas crudas: `ganancia = (Precio Productos + Otros Cargos) − Costo de Productos − Valor de Envío − Comisión Plataforma − Comisiones Acuerdos Comerciales − Valor Automatizaciones`. **No incluye `Gasto Publicitario`** (para no duplicar la pauta, que se carga aparte en Finanzas) — si las cifras de Mastershop no cuadran con lo que espera el usuario, revisar esta fórmula con él antes de tocarla, es una aproximación.
+- **Mapeo de estados** (`MASTERSHOP_ESTADO_MAP`): Entregada→ENTREGADO, Devuelta→DEVOLUCION, Cancelada→CANCELADO (excluido), Por Confirmar→PENDIENTE CONFIRMACION (excluido); Pendiente/Por Alistar/Por Recolectar/En Tránsito quedan tal cual, cuentan como "en proceso" — igual que cualquier estado no-final de Dropi.
+- **Fechas**: "Fecha Orden" de Mastershop viene en `M/D/YYYY` (no `DD-MM-YYYY` como Dropi) — `extract_year_month()` ya distingue ambos formatos por el rango del día/mes.
+- **Resumen de Cierre** y **Geografía de Pedidos**: pestañas Todo / Dropi / Mastershop (solo aparecen si el período tiene algo de Mastershop cargado) — filtran por `platform` todo excepto los costos/ingresos compartidos de toda la tienda (pauta, otros gastos/ingresos en Resumen; gasto publicitario por región en la pestaña Rentabilidad de Geografía), que solo se muestran en "Todo" — restarlos en una vista de una sola plataforma daría un total negativo falso (ya pasó, ver el commit que lo arregló). Tendencias, Recomendaciones y Errores de Despacho todavía no tienen selector propio y siempre muestran el combinado.
 
 ## Contexto adicional (si existe la carpeta `contexto-claude/`)
 

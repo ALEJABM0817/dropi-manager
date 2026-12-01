@@ -170,7 +170,7 @@ function DetailModal({ product, period, onClose }) {
               <div style={{ background: '#fffbeb', borderRadius: 8, padding: '12px 14px' }}>
                 <div style={{ fontSize: 11, color: '#64748b', fontWeight: 700, marginBottom: 4 }}>GASTO EN PAUTA</div>
                 <div style={{ fontSize: 18, fontWeight: 800, color: '#d97706' }}>{fmt(f.gasto_pauta)}</div>
-                <div style={{ fontSize: 11, color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <div title={f.campanas ? f.campanas.split(',').join(', ') : ''} style={{ fontSize: 11, color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {f.campanas ? f.campanas.split(',').join(', ') : 'Sin campañas asignadas'}
                 </div>
               </div>
@@ -398,7 +398,7 @@ export default function ProductsPage() {
                 <tbody>
                   {products.map((p, i) => (
                     <tr key={p.grupo} style={{ background: i % 2 === 0 ? '#fff' : '#fafafa', cursor: 'pointer' }} onClick={() => setSelected(p)}>
-                      <td style={{ ...s.td, fontWeight: 700, color: '#1e293b', maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      <td title={p.producto} style={{ ...s.td, fontWeight: 700, color: '#1e293b', maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         🏷️ {p.producto}
                       </td>
                       <td style={{ ...s.td, color: '#16a34a', fontWeight: 600 }}>{fmt(p.ingreso_estimado)}</td>
@@ -464,7 +464,7 @@ export default function ProductsPage() {
                   style={{ background: i % 2 === 0 ? '#fff' : '#fafafa', cursor: 'pointer' }}
                   onClick={() => setSelected(p)}
                 >
-                  <td style={{ ...s.td, fontWeight: 700, color: '#1e293b', maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  <td title={p.producto} style={{ ...s.td, fontWeight: 700, color: '#1e293b', maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     🏷️ {p.producto}
                   </td>
                   <td style={s.td}>

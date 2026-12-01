@@ -333,7 +333,7 @@ function AdSpendCard({ periodId, storeId, products, departments }) {
               <div style={{ fontSize: 12, fontWeight: 700, color: '#64748b', marginBottom: 6 }}>{groupName}</div>
               {rows.map(c => (
                 <div key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', borderBottom: '1px solid #f1f5f9' }}>
-                  <div style={{ flex: 1, fontSize: 13, color: '#1e293b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <div title={c.campaign_name} style={{ flex: 1, fontSize: 13, color: '#1e293b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {c.campaign_name}
                   </div>
                   <div style={{ fontSize: 13, fontWeight: 700, color: '#f59e0b', minWidth: 100, textAlign: 'right' }}>
@@ -405,11 +405,17 @@ function AdSpendCard({ periodId, storeId, products, departments }) {
   );
 }
 
+const PLATFORMS = [
+  { value: 'dropi', label: 'Dropi' },
+  { value: 'mastershop', label: 'Mastershop' },
+];
+
 export default function Upload() {
   const [stores, setStores] = useState([]);
   const [storeId, setStoreId] = useState('');
   const [year, setYear] = useState(previousMonth().year);
   const [month, setMonth] = useState(previousMonth().month);
+  const [platform, setPlatform] = useState('dropi');
   const [fileOrders, setFileOrders] = useState(null);
   const [fileProducts, setFileProducts] = useState(null);
   const [dragOrders, setDragOrders] = useState(false);
@@ -417,6 +423,7 @@ export default function Upload() {
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState([]);
   const [loadedData, setLoadedData] = useState(null);
+  const [platformsLoaded, setPlatformsLoaded] = useState({ orders: {}, product_orders: {} });
   const [checkingPeriod, setCheckingPeriod] = useState(false);
   const [productNames, setProductNames] = useState([]);
   const [departmentNames, setDepartmentNames] = useState([]);
@@ -435,25 +442,26 @@ export default function Upload() {
       const sid = Number(storeId);
       const periodRes = await api.post('/periods', { year, month, store_id: sid });
       const period_id = periodRes.data.id;
-      const [ordersRes, productsRes, groupsRes, deptRes] = await Promise.all([
-        api.get('/orders/summary', { params: { period_id, store_id: sid } }),
-        api.get('/product-orders/summary', { params: { period_id, store_id: sid } }),
+      const [platformsRes, groupsRes, deptRes] = await Promise.all([
+        api.get('/orders/platforms', { params: { period_id, store_id: sid } }),
         api.get('/product-orders/groups', { params: { period_id, store_id: sid } }),
         api.get('/departments/all', { params: { store_id: sid } }),
       ]);
-      const ordersCount = ordersRes.data.total_orders || 0;
-      const productsCount = productsRes.data?.total_orders || (productsRes.data?.products || []).reduce((sum, p) => sum + (p.total || 0), 0);
+      setPlatformsLoaded(platformsRes.data || { orders: {}, product_orders: {} });
+      const ordersCount = (platformsRes.data?.orders || {})[platform] || 0;
+      const productsCount = (platformsRes.data?.product_orders || {})[platform] || 0;
       setLoadedData({ period_id, ordersCount, productsCount });
       setProductNames(groupsRes.data || []);
       setDepartmentNames(deptRes.data || []);
     } catch {
       setLoadedData(null);
+      setPlatformsLoaded({ orders: {}, product_orders: {} });
       setProductNames([]);
       setDepartmentNames([]);
     } finally {
       setCheckingPeriod(false);
     }
-  }, [storeId, year, month]);
+  }, [storeId, year, month, platform]);
 
   useEffect(() => { checkLoaded(); }, [checkLoaded]);
 
@@ -489,6 +497,7 @@ export default function Upload() {
         f.append('file', fileOrders);
         f.append('period_id', period_id);
         f.append('store_id', storeId);
+        f.append('platform', platform);
         if (confirm) f.append('confirm', 'true');
         return f;
       });
@@ -499,6 +508,7 @@ export default function Upload() {
         f.append('file', fileProducts);
         f.append('period_id', period_id);
         f.append('store_id', storeId);
+        f.append('platform', platform);
         if (confirm) f.append('confirm', 'true');
         return f;
       });
@@ -518,21 +528,21 @@ export default function Upload() {
   }
 
   async function handleClearOrders() {
-    if (!loadedData?.period_id || !window.confirm('¿Eliminar todas las órdenes de este período? Esta acción no se puede deshacer.')) return;
-    await api.delete('/orders/clear', { params: { period_id: loadedData.period_id, store_id: storeId } });
+    if (!loadedData?.period_id || !window.confirm(`¿Eliminar las órdenes de ${PLATFORMS.find(p => p.value === platform)?.label} de este período? Esta acción no se puede deshacer.`)) return;
+    await api.delete('/orders/clear', { params: { period_id: loadedData.period_id, store_id: storeId, platform } });
     checkLoaded();
     setResults([{ ok: true, msg: '✓ Órdenes eliminadas de este período' }]);
   }
 
   async function handleClearProducts() {
-    if (!loadedData?.period_id || !window.confirm('¿Eliminar todos los registros de productos de este período? Esta acción no se puede deshacer.')) return;
-    await api.delete('/product-orders/clear', { params: { period_id: loadedData.period_id, store_id: storeId } });
+    if (!loadedData?.period_id || !window.confirm(`¿Eliminar los registros de productos de ${PLATFORMS.find(p => p.value === platform)?.label} de este período? Esta acción no se puede deshacer.`)) return;
+    await api.delete('/product-orders/clear', { params: { period_id: loadedData.period_id, store_id: storeId, platform } });
     checkLoaded();
     setResults([{ ok: true, msg: '✓ Órdenes por producto eliminadas de este período' }]);
   }
 
   async function handleClearAll() {
-    if (!loadedData?.period_id || !window.confirm('¿Eliminar TODOS los datos cargados (órdenes + productos) de este período? Esta acción no se puede deshacer.')) return;
+    if (!loadedData?.period_id || !window.confirm('¿Eliminar TODOS los datos cargados (ambas plataformas, órdenes + productos) de este período? Esta acción no se puede deshacer.')) return;
     await Promise.all([
       api.delete('/orders/clear', { params: { period_id: loadedData.period_id, store_id: storeId } }),
       api.delete('/product-orders/clear', { params: { period_id: loadedData.period_id, store_id: storeId } }),
@@ -545,14 +555,16 @@ export default function Upload() {
   for (let y = 2023; y <= new Date().getFullYear() + 1; y++) years.push(y);
   const canUpload = fileOrders && fileProducts && storeId && !loading;
   const storeName = stores.find(st => st.id == storeId)?.name || '';
-  const hasData = loadedData && (loadedData.ordersCount > 0 || loadedData.productsCount > 0);
+  const anyPlatformLoaded = Object.values(platformsLoaded.orders || {}).some(c => c > 0)
+    || Object.values(platformsLoaded.product_orders || {}).some(c => c > 0);
 
   return (
     <div>
       <div style={s.title}>Cargar Excel de Órdenes</div>
       <div style={s.sub}>
-        Importa los archivos descargados de Dropi para el cierre mensual.
-        Se requieren <strong>ambos archivos</strong>: Órdenes y Órdenes por Producto.
+        Importa los archivos de pedidos para el cierre mensual — de <strong>Dropi</strong> o de <strong>Mastershop</strong>,
+        cada plataforma con su propia carga independiente para el mismo período. Se requieren <strong>ambos archivos</strong> de
+        la plataforma elegida: Órdenes (todas) y Órdenes por Producto.
       </div>
 
       <div style={s.card}>
@@ -578,52 +590,80 @@ export default function Upload() {
           </div>
         </div>
 
-        {/* Status de datos cargados */}
-        {hasData && (
+        <div style={s.group}>
+          <label style={s.label}>Plataforma de este Excel</label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            {PLATFORMS.map(p => (
+              <button
+                key={p.value}
+                onClick={() => setPlatform(p.value)}
+                style={{
+                  flex: 1, padding: '9px 12px', borderRadius: RADIUS.control, fontSize: 13, fontWeight: 700,
+                  cursor: 'pointer', border: platform === p.value ? `1.5px solid ${COLOR.accent}` : `1.5px solid ${COLOR.border}`,
+                  background: platform === p.value ? COLOR.accentBg : '#fff',
+                  color: platform === p.value ? COLOR.accent : COLOR.textMuted,
+                }}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Status de datos cargados — ambas plataformas, aunque solo una esté seleccionada arriba */}
+        {anyPlatformLoaded && (
           <div style={{ background: '#eff6ff', borderRadius: 8, padding: '12px 16px', marginBottom: 18, border: '1px solid #bfdbfe' }}>
             <div style={{ fontSize: 13, fontWeight: 700, color: '#1e40af', marginBottom: 8 }}>
               Datos cargados · {MONTHS[month - 1]} {year} · {storeName}
             </div>
-            <div style={{ display: 'flex', gap: 16, marginBottom: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 8, height: 8, borderRadius: '50%', background: loadedData.ordersCount > 0 ? '#22c55e' : '#cbd5e1', display: 'inline-block' }} />
-                <span style={{ fontSize: 12, color: '#374151' }}>Órdenes: <strong>{loadedData.ordersCount}</strong></span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 8, height: 8, borderRadius: '50%', background: loadedData.productsCount > 0 ? '#22c55e' : '#cbd5e1', display: 'inline-block' }} />
-                <span style={{ fontSize: 12, color: '#374151' }}>Productos: <strong>{loadedData.productsCount}</strong></span>
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {loadedData.ordersCount > 0 && (
+            {PLATFORMS.map(p => {
+              const oc = (platformsLoaded.orders || {})[p.value] || 0;
+              const pc = (platformsLoaded.product_orders || {})[p.value] || 0;
+              if (!oc && !pc) return null;
+              return (
+                <div key={p.value} style={{ display: 'flex', gap: 16, marginBottom: 4 }}>
+                  <span style={{ fontSize: 12, fontWeight: 700, color: '#1e3a8a', minWidth: 78 }}>{p.label}:</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: oc > 0 ? '#22c55e' : '#cbd5e1', display: 'inline-block' }} />
+                    <span style={{ fontSize: 12, color: '#374151' }}>Órdenes: <strong>{oc}</strong></span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: pc > 0 ? '#22c55e' : '#cbd5e1', display: 'inline-block' }} />
+                    <span style={{ fontSize: 12, color: '#374151' }}>Productos: <strong>{pc}</strong></span>
+                  </div>
+                </div>
+              );
+            })}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+              {loadedData?.ordersCount > 0 && (
                 <button onClick={handleClearOrders}
                   style={{ padding: '5px 12px', background: '#fff', border: '1px solid #fca5a5', borderRadius: 6,
                            fontSize: 12, color: '#dc2626', cursor: 'pointer', fontWeight: 600 }}>
-                  Eliminar órdenes
+                  Eliminar órdenes ({PLATFORMS.find(p => p.value === platform)?.label})
                 </button>
               )}
-              {loadedData.productsCount > 0 && (
+              {loadedData?.productsCount > 0 && (
                 <button onClick={handleClearProducts}
                   style={{ padding: '5px 12px', background: '#fff', border: '1px solid #fca5a5', borderRadius: 6,
                            fontSize: 12, color: '#dc2626', cursor: 'pointer', fontWeight: 600 }}>
-                  Eliminar productos
+                  Eliminar productos ({PLATFORMS.find(p => p.value === platform)?.label})
                 </button>
               )}
-              {loadedData.ordersCount > 0 && loadedData.productsCount > 0 && (
-                <button onClick={handleClearAll}
-                  style={{ padding: '5px 12px', background: '#fef2f2', border: '1px solid #fca5a5', borderRadius: 6,
-                           fontSize: 12, color: '#dc2626', cursor: 'pointer', fontWeight: 700 }}>
-                  Eliminar todo
-                </button>
-              )}
+              <button onClick={handleClearAll}
+                style={{ padding: '5px 12px', background: '#fef2f2', border: '1px solid #fca5a5', borderRadius: 6,
+                         fontSize: 12, color: '#dc2626', cursor: 'pointer', fontWeight: 700 }}>
+                Eliminar todo (ambas plataformas)
+              </button>
             </div>
           </div>
         )}
 
-        <label style={{ ...s.label, marginBottom: 10 }}>Archivos requeridos</label>
+        <label style={{ ...s.label, marginBottom: 10 }}>
+          Archivos requeridos — {PLATFORMS.find(p => p.value === platform)?.label}
+        </label>
 
         <FileDropzone
-          label="Excel de Órdenes (valores, ganancia, flete)"
+          label={platform === 'mastershop' ? 'Excel de Órdenes (todas)' : 'Excel de Órdenes (valores, ganancia, flete)'}
           icon="📋"
           file={fileOrders}
           onFile={setFileOrders}
@@ -631,7 +671,7 @@ export default function Upload() {
           dragState={[dragOrders, setDragOrders]}
         />
         <FileDropzone
-          label="Excel de Órdenes por Producto (productos, variaciones)"
+          label={platform === 'mastershop' ? 'Excel de Órdenes por Producto (con SKU)' : 'Excel de Órdenes por Producto (productos, variaciones)'}
           icon="🏷️"
           file={fileProducts}
           onFile={setFileProducts}
@@ -654,7 +694,7 @@ export default function Upload() {
           onClick={handleUpload}
           disabled={!canUpload}
         >
-          {loading ? 'Importando...' : hasData ? 'Reemplazar y cargar nuevos archivos' : 'Importar Ambos Archivos'}
+          {loading ? 'Importando...' : (loadedData?.ordersCount > 0 || loadedData?.productsCount > 0) ? 'Reemplazar y cargar nuevos archivos' : 'Importar Ambos Archivos'}
         </button>
 
         {results.map((r, i) => <div key={i} style={s.result(r.ok)}>{r.msg}</div>)}

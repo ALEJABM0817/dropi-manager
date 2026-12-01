@@ -416,6 +416,17 @@ with get_db() as conn:
     if "aplica_zindra_fem" not in ec_cols:
         conn.execute("ALTER TABLE expense_categories ADD COLUMN aplica_zindra_fem INTEGER DEFAULT 1")
 
+# Migration: add `platform` to orders/product_orders/order_status_history/excluded_leads —
+# lets the same period+store hold orders from more than one source (Dropi, Mastershop)
+# side by side instead of one replacing the other. Every row that already existed is
+# tagged 'dropi' (the only platform that existed before this column), so nothing already
+# loaded changes meaning or disappears from any report.
+with get_db() as conn:
+    for table in ("orders", "product_orders", "order_status_history", "excluded_leads"):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "platform" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN platform TEXT NOT NULL DEFAULT 'dropi'")
+
 def rows_to_list(rows):
     return [dict(r) for r in rows]
 
@@ -500,38 +511,46 @@ def is_envio_fantasma(producto: str) -> bool:
     phantom line item half the credit for a sale it didn't actually drive."""
     return "ENVIO" in normalize(producto or "")
 
-def allocate_product_financials(conn, period_id: int, store_id: int):
+def allocate_product_financials(conn, period_id: int, store_id: int, platform: Optional[str] = None):
     """Per-product_orders-row ingreso/costo_devolucion, using the REAL order (joined by
-    numero_guia) split proportionally by cantidad across every REAL product line in that
-    same order — so an order with several products (e.g. "chaqueta motera" + "chaqueta
-    ferrari" in one guide) doesn't get its ganancia/devolución cost counted in full for each
-    product. "Envío Prioritario"-style phantom upsell lines are excluded from that split
-    entirely (0 share) — the real product(s) in the same guide absorb 100% of the order's
-    ganancia instead, since the upsell revenue is really the real product's, not a separate
-    item's. Falls back to the store-wide average for rows with no guide match (older
-    imports, before numero_guia was captured) — including for a standalone envío row with no
-    real product sibling, so that money is never silently dropped."""
-    rows = conn.execute("""
-        SELECT po.producto, po.departamento_destino, po.estatus, po.cantidad, po.numero_guia,
+    numero_guia, scoped to the same platform so a Dropi and a Mastershop guide number can
+    never be matched to each other) split proportionally by cantidad across every REAL
+    product line in that same order — so an order with several products (e.g. "chaqueta
+    motera" + "chaqueta ferrari" in one guide) doesn't get its ganancia/devolución cost
+    counted in full for each product. "Envío Prioritario"-style phantom upsell lines are
+    excluded from that split entirely (0 share) — the real product(s) in the same guide
+    absorb 100% of the order's ganancia instead, since the upsell revenue is really the
+    real product's, not a separate item's. Falls back to the (optionally platform-scoped)
+    store-wide average for rows with no guide match (older imports, before numero_guia was
+    captured) — including for a standalone envío row with no real product sibling, so that
+    money is never silently dropped."""
+    pf_sql, pf_params = _platform_filter(platform)
+    po_pf_sql = pf_sql.replace("platform", "po.platform") if pf_sql else ""
+    rows = conn.execute(f"""
+        SELECT po.producto, po.departamento_destino, po.estatus, po.cantidad, po.numero_guia, po.platform,
                o.ganancia as order_ganancia, o.costo_devolucion_flete as order_costo_dev
         FROM product_orders po
-        LEFT JOIN orders o ON o.period_id=po.period_id AND o.store_id=po.store_id
+        LEFT JOIN orders o ON o.period_id=po.period_id AND o.store_id=po.store_id AND o.platform=po.platform
                            AND o.numero_guia=po.numero_guia AND po.numero_guia != ''
-        WHERE po.period_id=? AND po.store_id=?
-    """, (period_id, store_id)).fetchall()
+        WHERE po.period_id=? AND po.store_id=? {po_pf_sql}
+    """, (period_id, store_id, *pf_params)).fetchall()
 
     guide_totals: dict = {}
     for r in rows:
         if r["numero_guia"] and not is_envio_fantasma(r["producto"]):
-            guide_totals[r["numero_guia"]] = guide_totals.get(r["numero_guia"], 0) + (r["cantidad"] or 1)
+            key = (r["platform"], r["numero_guia"])
+            guide_totals[key] = guide_totals.get(key, 0) + (r["cantidad"] or 1)
 
-    avg_row = conn.execute("""
+    avg_row = conn.execute(f"""
         SELECT
-            (SELECT COALESCE(SUM(ganancia),0) FROM orders WHERE period_id=? AND store_id=? AND estatus='ENTREGADO') as ganancia_total,
-            (SELECT COUNT(*) FROM orders WHERE period_id=? AND store_id=? AND estatus='ENTREGADO') as entregados_total,
-            (SELECT COALESCE(SUM(costo_devolucion_flete),0) FROM orders WHERE period_id=? AND store_id=? AND estatus='DEVOLUCION') as devolucion_costo_total,
-            (SELECT COUNT(*) FROM orders WHERE period_id=? AND store_id=? AND estatus='DEVOLUCION') as devoluciones_total
-    """, (period_id, store_id, period_id, store_id, period_id, store_id, period_id, store_id)).fetchone()
+            (SELECT COALESCE(SUM(ganancia),0) FROM orders WHERE period_id=? AND store_id=? AND estatus='ENTREGADO' {pf_sql}) as ganancia_total,
+            (SELECT COUNT(*) FROM orders WHERE period_id=? AND store_id=? AND estatus='ENTREGADO' {pf_sql}) as entregados_total,
+            (SELECT COALESCE(SUM(costo_devolucion_flete),0) FROM orders WHERE period_id=? AND store_id=? AND estatus='DEVOLUCION' {pf_sql}) as devolucion_costo_total,
+            (SELECT COUNT(*) FROM orders WHERE period_id=? AND store_id=? AND estatus='DEVOLUCION' {pf_sql}) as devoluciones_total
+    """, (
+        period_id, store_id, *pf_params, period_id, store_id, *pf_params,
+        period_id, store_id, *pf_params, period_id, store_id, *pf_params,
+    )).fetchone()
     avg_ganancia = (avg_row["ganancia_total"] / avg_row["entregados_total"]) if avg_row["entregados_total"] else 0.0
     avg_costo_dev = (avg_row["devolucion_costo_total"] / avg_row["devoluciones_total"]) if avg_row["devoluciones_total"] else 0.0
 
@@ -539,12 +558,13 @@ def allocate_product_financials(conn, period_id: int, store_id: int):
     for r in rows:
         cantidad = r["cantidad"] or 1
         guide = r["numero_guia"]
+        guide_key = (r["platform"], guide)
         is_envio = is_envio_fantasma(r["producto"])
-        matched = bool(guide) and guide in guide_totals and r["order_ganancia"] is not None
+        matched = bool(guide) and guide_key in guide_totals and r["order_ganancia"] is not None
         if is_envio and matched:
             share = 0.0  # a real sibling product in this guide absorbs the full ganancia instead
         elif matched:
-            share = cantidad / guide_totals[guide]
+            share = cantidad / guide_totals[guide_key]
         else:
             share = 1.0  # no real product sibling found — fall back to the store average below
         ingreso = costo_dev = 0.0
@@ -639,38 +659,184 @@ def update_bogota(period_id: int, body: BogotaIn):
     return {"ok": True}
 
 @app.delete("/api/orders/clear")
-def clear_orders(period_id: int, store_id: int):
+def clear_orders(period_id: int, store_id: int, platform: Optional[str] = None):
+    pf_sql, pf_params = _platform_filter(platform)
     with get_db() as conn:
         deleted = conn.execute(
-            "DELETE FROM orders WHERE period_id=? AND store_id=?", (period_id, store_id)
+            f"DELETE FROM orders WHERE period_id=? AND store_id=? {pf_sql}", (period_id, store_id, *pf_params)
         ).rowcount
     return {"ok": True, "deleted": deleted}
 
 @app.delete("/api/product-orders/clear")
-def clear_product_orders(period_id: int, store_id: int):
+def clear_product_orders(period_id: int, store_id: int, platform: Optional[str] = None):
+    pf_sql, pf_params = _platform_filter(platform)
     with get_db() as conn:
         deleted = conn.execute(
-            "DELETE FROM product_orders WHERE period_id=? AND store_id=?", (period_id, store_id)
+            f"DELETE FROM product_orders WHERE period_id=? AND store_id=? {pf_sql}", (period_id, store_id, *pf_params)
         ).rowcount
     return {"ok": True, "deleted": deleted}
+
+@app.get("/api/orders/platforms")
+def orders_platforms(period_id: int, store_id: int):
+    """Which platforms (dropi/mastershop) have data loaded for this period+store, and how
+    much — lets Upload.jsx show per-platform status/clear without the frontend having to
+    call /orders/summary + /product-orders/summary once per platform just to find out."""
+    with get_db() as conn:
+        orders_rows = conn.execute(
+            "SELECT platform, COUNT(*) as count FROM orders WHERE period_id=? AND store_id=? GROUP BY platform",
+            (period_id, store_id)
+        ).fetchall()
+        product_rows = conn.execute(
+            "SELECT platform, COUNT(*) as count FROM product_orders WHERE period_id=? AND store_id=? GROUP BY platform",
+            (period_id, store_id)
+        ).fetchall()
+    return {
+        "orders": {r["platform"]: r["count"] for r in orders_rows},
+        "product_orders": {r["platform"]: r["count"] for r in product_rows},
+    }
 
 # ── ORDERS ───────────────────────────────────────────────────────────────────
 
 def extract_year_month(fecha_val):
-    """Best-effort (year, month) from a Dropi FECHA cell — either a real date (openpyxl
-    gives those for date-formatted columns) or a DD-MM-YYYY / YYYY-MM-DD string."""
+    """Best-effort (year, month) from an order FECHA cell — either a real date (openpyxl
+    gives those for date-formatted columns), a DD-MM-YYYY / YYYY-MM-DD string (Dropi), or
+    a M/D/YYYY string (Mastershop's "Fecha Orden"). The first two digits are ambiguous
+    between DD-MM and M-D, so when the first group is >12 it can only be a day (DD-MM-YYYY);
+    otherwise fall back to swapping in case it's actually M-D-YYYY."""
     if hasattr(fecha_val, "year") and hasattr(fecha_val, "month"):
         return (fecha_val.year, fecha_val.month)
     s = str(fecha_val or "").strip()
     m = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
     if m:
-        d, mo, y = m.groups()
-        return (int(y), int(mo))
+        a, b, y = (int(x) for x in m.groups())
+        if a > 12 and b <= 12:
+            return (y, b)  # a is clearly a day -> DD-MM-YYYY
+        if b > 12 and a <= 12:
+            return (y, a)  # b is clearly a day -> M-D-YYYY (Mastershop)
+        return (y, b)  # ambiguous (both <=12) -> assume DD-MM-YYYY, Dropi's own format
     m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
     if m:
         y, mo, d = m.groups()
         return (int(y), int(mo))
     return None
+
+# ── Mastershop (second platform) ────────────────────────────────────────────
+# Mastershop is a different dropshipping/order platform than Dropi, used alongside it for
+# the same stores. Its exports use different column names and don't come with a
+# precomputed profit column like Dropi's — ganancia is computed here from the raw money
+# columns. See CLAUDE.md for the full picture; the mapping below is the best-effort
+# translation from Mastershop's granular states into Dropi Manager's own vocabulary, so
+# every existing status-based report (despachado/entregado/devolución/en_proceso) keeps
+# working unchanged for both platforms.
+MASTERSHOP_ESTADO_MAP = {
+    "ENTREGADA": "ENTREGADO",
+    "DEVUELTA": "DEVOLUCION",
+    "CANCELADA": "CANCELADO",                 # excluded, same as Dropi's CANCELADO
+    "POR CONFIRMAR": "PENDIENTE CONFIRMACION",  # excluded, same as Dropi's — not yet a firm sale
+    "PENDIENTE": "PENDIENTE",                   # counted, en_proceso bucket (matches Dropi's own)
+    "POR ALISTAR": "POR ALISTAR",               # counted, en_proceso bucket
+    "POR RECOLECTAR": "POR RECOLECTAR",         # counted, en_proceso bucket
+    "EN TRANSITO": "EN TRANSITO",               # counted, en_proceso bucket (matches Dropi's own)
+}
+
+def map_mastershop_estado(raw: str) -> str:
+    key = normalize(raw or "")
+    return MASTERSHOP_ESTADO_MAP.get(key, key)
+
+MASTERSHOP_ORDERS_COL_MAP = {
+    "fecha": "Fecha Orden",
+    "numero_guia": "Nro de Guía",
+    "order_id": "ID Orden",
+    "estatus": "Estado de la Orden",
+    "nombre_cliente": "Cliente",
+    "telefono": "Teléfono",
+    "direccion": "Dirección",
+    "ciudad_destino": "Ciudad",
+    "departamento_destino": "Departamento",
+    "transportadora": "Transportadora",
+    "tipo_envio": "Método de Pago",
+    "novedad": "Última Novedad",
+    "valor_pedido": "Valor del Pedido",
+    "precio_productos": "Precio Productos",
+    "otros_cargos": "Otros Cargos",
+    "costo_productos": "Costo de Productos",
+    "valor_envio": "Valor de Envío",
+    "valor_envio_devolucion": "Valor Envío (Devolución)",
+    "valor_automatizaciones": "Valor Automatizaciones",
+    "comision_plataforma": "Comisión Plataforma",
+    "comisiones_acuerdos": "Comisiones Acuerdos Comerciales",
+}
+
+MASTERSHOP_PRODUCT_COL_MAP = {
+    "fecha": "Fecha Orden",
+    "numero_guia": "Nro de Guía",
+    "order_id": "ID Orden",
+    "estatus": "Estado de la Orden",
+    "departamento_destino": "Departamento",
+    "ciudad_destino": "Ciudad",
+    "transportadora": "Transportadora",
+    "producto": "Producto",
+    "sku": "SKU",
+    "cantidad": "Cantidad",
+}
+
+def mastershop_synthetic_guide(order_id: str) -> str:
+    """Mastershop orders not yet handed to a carrier (Pendiente/Por Alistar/Por Confirmar)
+    have no Nro de Guía — synthesize a stable per-order key instead of leaving it blank, so
+    the orders<->product_orders join (allocate_product_financials) still matches them
+    exactly instead of falling back to a store-wide average."""
+    return f"MS-{order_id}" if order_id else ""
+
+def split_mastershop_producto(raw: str, sku: str):
+    """Mastershop's product-file 'Producto' cell is '{SKU} - {Name} > {Variant}' (SKU and
+    the ' > variant' suffix are both optional) — split it into Dropi Manager's own
+    (producto, variacion) shape, so grouping/matching (canonical_product, resolve_group)
+    works identically for products coming from either platform."""
+    s = (raw or "").strip()
+    prefix = f"{sku} - " if sku else ""
+    if prefix and s.startswith(prefix):
+        s = s[len(prefix):]
+    elif s.startswith(" - "):
+        s = s[3:]
+    elif s.startswith("- "):
+        s = s[2:]
+    if " > " in s:
+        producto, variacion = s.split(" > ", 1)
+        return producto.strip(), variacion.strip()
+    return s.strip(), ""
+
+def compute_mastershop_financials(get_col, row_list, safe_float):
+    """Translates Mastershop's raw per-order money columns into the same (valor_facturado,
+    valor_compra_productos, ganancia, precio_flete, costo_devolucion_flete, comision,
+    total_proveedor) shape Dropi exports precomputed. Dropi's own 'ganancia' never includes
+    ad spend (that's tracked separately, per period, in Finanzas) — this mirrors that:
+    product revenue minus product cost, shipping, and platform/commercial commissions,
+    NOT minus 'Gasto Publicitario' (which would double-count against the Finanzas ad-spend
+    upload). Best-effort translation — flag to the user if a store's real Mastershop
+    numbers don't reconcile, the exact formula may need tuning per their commission terms."""
+    precio_productos = safe_float(get_col(row_list, "precio_productos"))
+    otros_cargos = safe_float(get_col(row_list, "otros_cargos"))
+    costo_productos = safe_float(get_col(row_list, "costo_productos"))
+    valor_envio = safe_float(get_col(row_list, "valor_envio"))
+    valor_envio_devolucion = safe_float(get_col(row_list, "valor_envio_devolucion"))
+    valor_automatizaciones = safe_float(get_col(row_list, "valor_automatizaciones"))
+    comision_plataforma = safe_float(get_col(row_list, "comision_plataforma"))
+    comisiones_acuerdos = safe_float(get_col(row_list, "comisiones_acuerdos"))
+    valor_pedido = safe_float(get_col(row_list, "valor_pedido"))
+
+    valor_compra_productos = precio_productos + otros_cargos
+    comision = comision_plataforma + comisiones_acuerdos
+    ganancia = valor_compra_productos - costo_productos - valor_envio - comision - valor_automatizaciones
+    costo_devolucion_flete = valor_envio_devolucion or valor_envio
+    return {
+        "valor_facturado": valor_pedido or valor_compra_productos,
+        "valor_compra_productos": valor_compra_productos,
+        "ganancia": ganancia,
+        "precio_flete": valor_envio,
+        "costo_devolucion_flete": costo_devolucion_flete,
+        "comision": comision,
+        "total_proveedor": costo_productos,
+    }
 
 def check_period_mismatch(fecha_values, expected_year: int, expected_month: int):
     """Compares the dominant (year, month) found across a column of FECHA cells against
@@ -726,8 +892,11 @@ async def upload_orders(
     file: UploadFile = File(...),
     period_id: int = Form(...),
     store_id: int = Form(...),
+    platform: str = Form("dropi"),
     confirm: bool = Form(False),
 ):
+    platform = (platform or "dropi").strip().lower()
+    is_mastershop = platform == "mastershop"
     content = await file.read()
     check_upload_size(content)
     wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
@@ -738,8 +907,10 @@ async def upload_orders(
         if cell.value:
             headers[normalize(str(cell.value))] = cell.column - 1
 
+    col_map = MASTERSHOP_ORDERS_COL_MAP if is_mastershop else COL_MAP
+
     def get_col(row_vals, field):
-        col_name = COL_MAP.get(field, "")
+        col_name = col_map.get(field, "")
         idx = headers.get(normalize(col_name))
         if idx is None:
             return None
@@ -766,46 +937,79 @@ async def upload_orders(
             fecha_str = fecha_val.strftime("%Y-%m-%d")
         else:
             fecha_str = str(fecha_val) if fecha_val else ""
+
+        if is_mastershop:
+            estatus_raw = str(get_col(row_list, "estatus") or "")
+            estatus = map_mastershop_estado(estatus_raw)
+            numero_guia = str(get_col(row_list, "numero_guia") or "").strip() \
+                or mastershop_synthetic_guide(str(get_col(row_list, "order_id") or "").strip())
+        else:
+            estatus = str(get_col(row_list, "estatus") or "")
+            numero_guia = str(get_col(row_list, "numero_guia") or "")
+
         # Excluded statuses never land in `orders` (keeps financial reports clean),
         # but are still useful leads for Meta Audiences (DP-07/08/09 segments) —
         # stash them separately instead of discarding.
-        estatus_val = str(get_col(row_list, "estatus") or "").strip().upper()
+        estatus_val = estatus.strip().upper()
         if estatus_val in EXCLUDED_STATUSES:
             excluded_rows_data.append((
                 period_id, store_id, fecha_str,
                 str(get_col(row_list, "nombre_cliente") or ""),
                 str(get_col(row_list, "telefono") or ""),
-                str(get_col(row_list, "estatus") or ""),
+                estatus,
                 str(get_col(row_list, "novedad") or ""),
                 str(get_col(row_list, "departamento_destino") or ""),
                 str(get_col(row_list, "ciudad_destino") or ""),
                 str(get_col(row_list, "direccion") or ""),
+                platform,
             ))
             continue
         fecha_values.append(fecha_val)
 
-        rows_data.append((
-            period_id, store_id,
-            fecha_str,
-            str(get_col(row_list, "nombre_cliente") or ""),
-            str(get_col(row_list, "telefono") or ""),
-            str(get_col(row_list, "numero_guia") or ""),
-            str(get_col(row_list, "estatus") or ""),
-            str(get_col(row_list, "tipo_envio") or ""),
-            str(get_col(row_list, "departamento_destino") or ""),
-            str(get_col(row_list, "ciudad_destino") or ""),
-            str(get_col(row_list, "direccion") or ""),
-            str(get_col(row_list, "transportadora") or ""),
-            safe_float(get_col(row_list, "valor_facturado")),
-            safe_float(get_col(row_list, "valor_compra_productos")),
-            safe_float(get_col(row_list, "ganancia")),
-            safe_float(get_col(row_list, "precio_flete")),
-            safe_float(get_col(row_list, "costo_devolucion_flete")),
-            safe_float(get_col(row_list, "comision")),
-            safe_float(get_col(row_list, "total_proveedor")),
-            str(get_col(row_list, "numero_factura") or ""),
-            str(get_col(row_list, "novedad") or ""),
-        ))
+        if is_mastershop:
+            fin = compute_mastershop_financials(get_col, row_list, safe_float)
+            rows_data.append((
+                period_id, store_id,
+                fecha_str,
+                str(get_col(row_list, "nombre_cliente") or ""),
+                str(get_col(row_list, "telefono") or ""),
+                numero_guia,
+                estatus,
+                str(get_col(row_list, "tipo_envio") or ""),
+                str(get_col(row_list, "departamento_destino") or ""),
+                str(get_col(row_list, "ciudad_destino") or ""),
+                str(get_col(row_list, "direccion") or ""),
+                str(get_col(row_list, "transportadora") or ""),
+                fin["valor_facturado"], fin["valor_compra_productos"], fin["ganancia"],
+                fin["precio_flete"], fin["costo_devolucion_flete"], fin["comision"], fin["total_proveedor"],
+                "",  # numero_factura — Mastershop has no equivalent
+                str(get_col(row_list, "novedad") or ""),
+                platform,
+            ))
+        else:
+            rows_data.append((
+                period_id, store_id,
+                fecha_str,
+                str(get_col(row_list, "nombre_cliente") or ""),
+                str(get_col(row_list, "telefono") or ""),
+                numero_guia,
+                estatus,
+                str(get_col(row_list, "tipo_envio") or ""),
+                str(get_col(row_list, "departamento_destino") or ""),
+                str(get_col(row_list, "ciudad_destino") or ""),
+                str(get_col(row_list, "direccion") or ""),
+                str(get_col(row_list, "transportadora") or ""),
+                safe_float(get_col(row_list, "valor_facturado")),
+                safe_float(get_col(row_list, "valor_compra_productos")),
+                safe_float(get_col(row_list, "ganancia")),
+                safe_float(get_col(row_list, "precio_flete")),
+                safe_float(get_col(row_list, "costo_devolucion_flete")),
+                safe_float(get_col(row_list, "comision")),
+                safe_float(get_col(row_list, "total_proveedor")),
+                str(get_col(row_list, "numero_factura") or ""),
+                str(get_col(row_list, "novedad") or ""),
+                platform,
+            ))
 
     if not confirm:
         with get_db() as conn:
@@ -838,58 +1042,69 @@ async def upload_orders(
         # /api/orders/status-journey answer "of the orders that were once X, what actually
         # happened to them" across re-uploads of this same month (e.g. re-uploading September
         # a few weeks later to see which RECLAME EN OFICINA packages got delivered since).
+        # Scoped to this platform so reloading Mastershop never touches Dropi's rows (or
+        # history) for the same period+store, and vice versa.
         conn.execute("""
-            INSERT INTO order_status_history (period_id, store_id, numero_guia, estatus, ganancia, costo_devolucion_flete)
-            SELECT period_id, store_id, numero_guia, estatus, ganancia, costo_devolucion_flete
-            FROM orders WHERE period_id=? AND store_id=? AND numero_guia != ''
-        """, (period_id, store_id))
-        conn.execute("DELETE FROM orders WHERE period_id=? AND store_id=?", (period_id, store_id))
+            INSERT INTO order_status_history (period_id, store_id, numero_guia, estatus, ganancia, costo_devolucion_flete, platform)
+            SELECT period_id, store_id, numero_guia, estatus, ganancia, costo_devolucion_flete, platform
+            FROM orders WHERE period_id=? AND store_id=? AND platform=? AND numero_guia != ''
+        """, (period_id, store_id, platform))
+        conn.execute("DELETE FROM orders WHERE period_id=? AND store_id=? AND platform=?", (period_id, store_id, platform))
         conn.executemany("""
             INSERT INTO orders (period_id, store_id, fecha, nombre_cliente, telefono, numero_guia, estatus,
                 tipo_envio, departamento_destino, ciudad_destino, direccion, transportadora,
                 valor_facturado, valor_compra_productos, ganancia, precio_flete, costo_devolucion_flete,
-                comision, total_proveedor, numero_factura, novedad)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                comision, total_proveedor, numero_factura, novedad, platform)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, rows_data)
 
-        conn.execute("DELETE FROM excluded_leads WHERE period_id=? AND store_id=?", (period_id, store_id))
+        conn.execute("DELETE FROM excluded_leads WHERE period_id=? AND store_id=? AND platform=?", (period_id, store_id, platform))
         conn.executemany("""
             INSERT INTO excluded_leads (period_id, store_id, fecha, nombre_cliente, telefono, estatus,
-                novedad, departamento_destino, ciudad_destino, direccion)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
+                novedad, departamento_destino, ciudad_destino, direccion, platform)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)
         """, excluded_rows_data)
 
     return {"ok": True, "imported": len(rows_data), "excluded_leads": len(excluded_rows_data)}
 
+def _platform_filter(platform: Optional[str]):
+    """Common 'AND platform=?' clause + its param, or ('', []) to include every platform
+    (the default everywhere except the Resumen/Upload pages, which let the user pick one)."""
+    platform = (platform or "").strip().lower()
+    if platform and platform != "all":
+        return "AND platform=?", [platform]
+    return "", []
+
 @app.get("/api/orders/summary")
-def orders_summary(period_id: int, store_id: int):
+def orders_summary(period_id: int, store_id: int, platform: Optional[str] = None):
+    pf_sql, pf_params = _platform_filter(platform)
     with get_db() as conn:
         entregado = conn.execute(
-            "SELECT COALESCE(SUM(ganancia),0) as total, COUNT(*) as count FROM orders WHERE period_id=? AND store_id=? AND estatus='ENTREGADO'",
-            (period_id, store_id)
+            f"SELECT COALESCE(SUM(ganancia),0) as total, COUNT(*) as count FROM orders WHERE period_id=? AND store_id=? AND estatus='ENTREGADO' {pf_sql}",
+            (period_id, store_id, *pf_params)
         ).fetchone()
         devolucion = conn.execute(
-            "SELECT COALESCE(SUM(costo_devolucion_flete),0) as total, COUNT(*) as count FROM orders WHERE period_id=? AND store_id=? AND estatus='DEVOLUCION'",
-            (period_id, store_id)
+            f"SELECT COALESCE(SUM(costo_devolucion_flete),0) as total, COUNT(*) as count FROM orders WHERE period_id=? AND store_id=? AND estatus='DEVOLUCION' {pf_sql}",
+            (period_id, store_id, *pf_params)
         ).fetchone()
         total = conn.execute(
-            "SELECT COUNT(*) as count FROM orders WHERE period_id=? AND store_id=?",
-            (period_id, store_id)
+            f"SELECT COUNT(*) as count FROM orders WHERE period_id=? AND store_id=? {pf_sql}",
+            (period_id, store_id, *pf_params)
         ).fetchone()
-        en_proceso = conn.execute("""
+        en_proceso = conn.execute(f"""
             SELECT COUNT(*) as count,
                    COALESCE(SUM(CASE WHEN UPPER(transportadora) IN ('INTERRAPIDISIMO','INTERRAPIDÍSIMO','IR')
                        THEN precio_flete ELSE precio_flete * 0.8 END), 0) as costo_estimado
-            FROM orders WHERE period_id=? AND store_id=? AND estatus NOT IN ('ENTREGADO','DEVOLUCION')
-        """, (period_id, store_id)).fetchone()
-        en_proceso_orders = conn.execute("""
+            FROM orders WHERE period_id=? AND store_id=? AND estatus NOT IN ('ENTREGADO','DEVOLUCION') {pf_sql}
+        """, (period_id, store_id, *pf_params)).fetchone()
+        en_proceso_orders = conn.execute(f"""
             SELECT numero_guia, nombre_cliente, estatus, transportadora, departamento_destino,
                    ciudad_destino, precio_flete,
                    CASE WHEN UPPER(transportadora) IN ('INTERRAPIDISIMO','INTERRAPIDÍSIMO','IR')
                        THEN precio_flete ELSE precio_flete * 0.8 END as costo_estimado
-            FROM orders WHERE period_id=? AND store_id=? AND estatus NOT IN ('ENTREGADO','DEVOLUCION')
+            FROM orders WHERE period_id=? AND store_id=? AND estatus NOT IN ('ENTREGADO','DEVOLUCION') {pf_sql}
             ORDER BY estatus, precio_flete DESC
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
         period_row = conn.execute(
             "SELECT total_pedidos, COALESCE(total_pedidos_shopify,0) as total_pedidos_shopify, "
             "COALESCE(total_pedidos_whatsapp,0) as total_pedidos_whatsapp FROM periods WHERE id=?",
@@ -899,11 +1114,11 @@ def orders_summary(period_id: int, store_id: int):
         total_pedidos_shopify = period_row["total_pedidos_shopify"] if period_row else 0
         total_pedidos_whatsapp = period_row["total_pedidos_whatsapp"] if period_row else 0
 
-        otros = conn.execute("""
+        otros = conn.execute(f"""
             SELECT estatus, COUNT(*) as count
-            FROM orders WHERE period_id=? AND store_id=? AND estatus NOT IN ('ENTREGADO','DEVOLUCION')
+            FROM orders WHERE period_id=? AND store_id=? AND estatus NOT IN ('ENTREGADO','DEVOLUCION') {pf_sql}
             GROUP BY estatus ORDER BY count DESC
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
 
     return {
         "entregado": dict(entregado),
@@ -1001,15 +1216,16 @@ def orders_by_status(period_id: int, store_id: int, estatus: str):
     return result
 
 @app.get("/api/orders/by-carrier")
-def orders_by_carrier(period_id: int, store_id: int):
+def orders_by_carrier(period_id: int, store_id: int, platform: Optional[str] = None):
     """Returns despachados/entregados/devoluciones/en_proceso breakdown per transportadora,
     with a detail of individual statuses (e.g. RECLAME EN OFICINA) per carrier."""
+    pf_sql, pf_params = _platform_filter(platform)
     with get_db() as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT transportadora, estatus, COUNT(*) as cnt
-            FROM orders WHERE period_id=? AND store_id=?
+            FROM orders WHERE period_id=? AND store_id=? {pf_sql}
             GROUP BY transportadora, estatus
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
 
     by_carrier: dict = {}
     for r in rows:
@@ -1868,8 +2084,11 @@ async def upload_product_orders(
     file: UploadFile = File(...),
     period_id: int = Form(...),
     store_id: int = Form(...),
+    platform: str = Form("dropi"),
     confirm: bool = Form(False),
 ):
+    platform = (platform or "dropi").strip().lower()
+    is_mastershop = platform == "mastershop"
     content = await file.read()
     check_upload_size(content)
     wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
@@ -1880,8 +2099,10 @@ async def upload_product_orders(
         if cell.value:
             headers[normalize(str(cell.value))] = cell.column - 1
 
+    col_map = MASTERSHOP_PRODUCT_COL_MAP if is_mastershop else PRODUCT_COL_MAP
+
     def get_col(row_vals, field):
-        col_name = PRODUCT_COL_MAP.get(field, "")
+        col_name = col_map.get(field, "")
         idx = headers.get(normalize(col_name))
         if idx is None:
             return None
@@ -1894,7 +2115,11 @@ async def upload_product_orders(
         if all(c is None for c in row):
             continue
         row_list = list(row)
-        estatus_val = str(get_col(row_list, "estatus") or "").strip().upper()
+
+        if is_mastershop:
+            estatus_val = map_mastershop_estado(str(get_col(row_list, "estatus") or "")).strip().upper()
+        else:
+            estatus_val = str(get_col(row_list, "estatus") or "").strip().upper()
         if estatus_val in EXCLUDED_STATUSES:
             continue
         fecha_values.append(get_col(row_list, "fecha"))
@@ -1903,17 +2128,30 @@ async def upload_product_orders(
             cantidad = int(cantidad_raw) if cantidad_raw else 1
         except (ValueError, TypeError):
             cantidad = 1
+
+        if is_mastershop:
+            numero_guia = str(get_col(row_list, "numero_guia") or "").strip() \
+                or mastershop_synthetic_guide(str(get_col(row_list, "order_id") or "").strip())
+            producto, variacion = split_mastershop_producto(
+                str(get_col(row_list, "producto") or ""), str(get_col(row_list, "sku") or "").strip()
+            )
+        else:
+            numero_guia = str(get_col(row_list, "numero_guia") or "")
+            producto = str(get_col(row_list, "producto") or "")
+            variacion = str(get_col(row_list, "variacion") or "")
+
         rows_data.append((
             period_id, store_id,
             str(get_col(row_list, "order_id") or ""),
-            str(get_col(row_list, "numero_guia") or ""),
+            numero_guia,
             estatus_val,
             str(get_col(row_list, "departamento_destino") or ""),
             str(get_col(row_list, "ciudad_destino") or ""),
             str(get_col(row_list, "transportadora") or ""),
-            str(get_col(row_list, "producto") or ""),
-            str(get_col(row_list, "variacion") or ""),
+            producto,
+            variacion,
             cantidad,
+            platform,
         ))
 
     if not confirm:
@@ -1933,32 +2171,33 @@ async def upload_product_orders(
                 })
 
     with get_db() as conn:
-        conn.execute("DELETE FROM product_orders WHERE period_id=? AND store_id=?", (period_id, store_id))
+        conn.execute("DELETE FROM product_orders WHERE period_id=? AND store_id=? AND platform=?", (period_id, store_id, platform))
         conn.executemany("""
             INSERT INTO product_orders (period_id, store_id, order_id, numero_guia, estatus,
-                departamento_destino, ciudad_destino, transportadora, producto, variacion, cantidad)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                departamento_destino, ciudad_destino, transportadora, producto, variacion, cantidad, platform)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         """, rows_data)
 
     return {"ok": True, "imported": len(rows_data)}
 
 @app.get("/api/product-orders/summary")
-def product_orders_summary(period_id: int, store_id: int):
+def product_orders_summary(period_id: int, store_id: int, platform: Optional[str] = None):
+    pf_sql, pf_params = _platform_filter(platform)
     with get_db() as conn:
         total = conn.execute(
-            "SELECT COUNT(*) FROM product_orders WHERE period_id=? AND store_id=?",
-            (period_id, store_id)
+            f"SELECT COUNT(*) FROM product_orders WHERE period_id=? AND store_id=? {pf_sql}",
+            (period_id, store_id, *pf_params)
         ).fetchone()[0]
-        raw_rows = conn.execute("""
+        raw_rows = conn.execute(f"""
             SELECT producto,
                    COUNT(*) as total,
                    SUM(CASE WHEN estatus='ENTREGADO' THEN 1 ELSE 0 END) as entregados,
                    SUM(CASE WHEN estatus='DEVOLUCION' THEN 1 ELSE 0 END) as devoluciones,
                    SUM(CASE WHEN estatus IN ('RECLAME EN OFICINA','EN BODEGA DESTINO','BODEGA DESTINO','EN BODEGA ORIGEN','EN TERMINAL DESTINO') THEN 1 ELSE 0 END) as en_proceso,
                    SUM(cantidad) as unidades
-            FROM product_orders WHERE period_id=? AND store_id=?
+            FROM product_orders WHERE period_id=? AND store_id=? {pf_sql}
             GROUP BY producto
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
         ad_spend_rows = conn.execute("""
             SELECT producto, SUM(spend) as ad_spend
             FROM ad_campaigns WHERE period_id=? AND store_id=? AND producto IS NOT NULL
@@ -1987,7 +2226,7 @@ def product_orders_summary(period_id: int, store_id: int):
         # Real per-order ganancia/costo_devolucion, split proportionally across every
         # product in the same order (via numero_guia) — avoids double-counting when an
         # order bundles several products.
-        alloc_rows, _, _ = allocate_product_financials(conn, period_id, store_id)
+        alloc_rows, _, _ = allocate_product_financials(conn, period_id, store_id, platform)
         ingreso_by_group: dict = {}
         costo_dev_by_group: dict = {}
         for r in alloc_rows:
