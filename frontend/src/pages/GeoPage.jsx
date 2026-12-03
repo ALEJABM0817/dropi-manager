@@ -140,8 +140,16 @@ const SORT_OPTIONS = [
   { key: 'ganancia_total', label: 'Ganancia' },
 ];
 
+const PLATFORM_TABS = [
+  { value: 'all', label: 'Todo' },
+  { value: 'dropi', label: 'Dropi' },
+  { value: 'mastershop', label: 'Mastershop' },
+];
+
 export default function GeoPage() {
   const [period, setPeriod]   = useState(null);
+  const [platform, setPlatform] = useState('all');
+  const [platformsLoaded, setPlatformsLoaded] = useState({ orders: {}, product_orders: {} });
   const [data, setData]       = useState(null);
   const [search, setSearch]   = useState('');
   const [sortKey, setSortKey] = useState('total');
@@ -152,19 +160,33 @@ export default function GeoPage() {
   const [deptExpanded, setDeptExpanded]         = useState(null);  // "carrier||dept"
   const [profitData, setProfitData] = useState(null);
 
-  const load = useCallback(async (p) => {
+  const isCombinedView = platform === 'all';
+  const hasMastershop = (platformsLoaded.orders?.mastershop || 0) > 0 || (platformsLoaded.product_orders?.mastershop || 0) > 0;
+
+  const load = useCallback(async (p, plat) => {
     if (!p?.period_id) return;
-    const res = await api.get('/orders/geo-breakdown', {
-      params: { period_id: p.period_id, store_id: p.store_id },
-    });
+    const platformParam = plat && plat !== 'all' ? plat : undefined;
+    const [res, platformsRes] = await Promise.all([
+      api.get('/orders/geo-breakdown', {
+        params: { period_id: p.period_id, store_id: p.store_id, platform: platformParam },
+      }),
+      api.get('/orders/platforms', { params: { period_id: p.period_id, store_id: p.store_id } }),
+    ]);
     setData(res.data);
+    setPlatformsLoaded(platformsRes.data || { orders: {}, product_orders: {} });
+    // El gasto publicitario por región/departamento es de toda la tienda, no se puede partir
+    // por plataforma — ese cruce (pestaña Rentabilidad) solo tiene sentido combinado ("Todo").
+    if (plat && plat !== 'all') {
+      setProfitData(null);
+      return;
+    }
     const profitRes = await api.get('/geo-profitability', {
       params: { period_id: p.period_id, store_id: p.store_id },
     });
     setProfitData(profitRes.data);
   }, []);
 
-  useEffect(() => { if (period) load(period); }, [period]);
+  useEffect(() => { if (period) load(period, platform); }, [period, platform]);
 
   // Build dept rows with computed pct
   const deptRows = useMemo(() => {
@@ -293,6 +315,25 @@ export default function GeoPage() {
       </div>
 
       <PeriodSelector value={period} onChange={setPeriod} />
+
+      {period && hasMastershop && (
+        <div style={{ display: 'flex', gap: 8, marginBottom: 18 }}>
+          {PLATFORM_TABS.map(t => (
+            <button
+              key={t.value}
+              onClick={() => setPlatform(t.value)}
+              style={{
+                padding: '7px 16px', borderRadius: RADIUS.control, fontSize: 13, fontWeight: 700,
+                cursor: 'pointer', border: platform === t.value ? `1.5px solid ${COLOR.accent}` : `1.5px solid ${COLOR.border}`,
+                background: platform === t.value ? COLOR.accentBg : '#fff',
+                color: platform === t.value ? COLOR.accent : COLOR.textFaint,
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       {!period && <div style={s.noData}>Selecciona una tienda y período para ver la geografía</div>}
 
@@ -695,7 +736,13 @@ export default function GeoPage() {
           )}
 
           {/* RENTABILIDAD TAB */}
-          {tab === 'rentabilidad' && profitData && (() => {
+          {tab === 'rentabilidad' && !isCombinedView && (
+            <div style={{ fontSize: 13, color: '#94a3b8', background: '#f8fafc', borderRadius: 8, padding: '12px 14px' }}>
+              El gasto publicitario por región es de toda la tienda y no se divide por plataforma —
+              selecciona <strong>Todo</strong> arriba para ver la rentabilidad por departamento.
+            </div>
+          )}
+          {tab === 'rentabilidad' && isCombinedView && profitData && (() => {
             const rows = profitData.departamentos;
             const totalIngreso = rows.reduce((s, r) => s + r.ingreso_neto, 0);
             const totalPauta = rows.reduce((s, r) => s + r.ad_spend, 0);

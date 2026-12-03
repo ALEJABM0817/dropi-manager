@@ -1333,14 +1333,15 @@ def status_journey(period_id: int, store_id: int, estatus: str):
 
 
 @app.get("/api/orders/geo-breakdown")
-def geo_breakdown(period_id: int, store_id: int):
+def geo_breakdown(period_id: int, store_id: int, platform: Optional[str] = None):
+    pf_sql, pf_params = _platform_filter(platform)
     with get_db() as conn:
         # "en_proceso" here means specifically "heading toward a devolución" (RECLAME EN
         # OFICINA, EN BODEGA, etc.) — NOT every non-final status. Statuses like GUIA_GENERADA,
         # NOVEDAD or EN REPARTO are still in flight but aren't a devolución warning sign, so
         # they fall through to "otros" instead — added explicitly so total always equals
         # entregados + devoluciones + en_proceso + otros (no silently-missing orders).
-        by_dept = conn.execute("""
+        by_dept = conn.execute(f"""
             SELECT departamento_destino,
                    COUNT(*) as total,
                    SUM(CASE WHEN estatus='ENTREGADO' THEN 1 ELSE 0 END) as entregados,
@@ -1349,12 +1350,12 @@ def geo_breakdown(period_id: int, store_id: int):
                    SUM(CASE WHEN estatus NOT IN ('ENTREGADO','DEVOLUCION','RECLAME EN OFICINA','EN BODEGA DESTINO','BODEGA DESTINO','EN BODEGA ORIGEN','EN TERMINAL DESTINO') THEN 1 ELSE 0 END) as otros,
                    SUM(CASE WHEN estatus='ENTREGADO' THEN ganancia ELSE 0 END) as ganancia_total,
                    SUM(CASE WHEN estatus='DEVOLUCION' THEN costo_devolucion_flete ELSE 0 END) as costo_devolucion
-            FROM orders WHERE period_id=? AND store_id=?
+            FROM orders WHERE period_id=? AND store_id=? {pf_sql}
             GROUP BY departamento_destino
             ORDER BY total DESC
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
 
-        by_city = conn.execute("""
+        by_city = conn.execute(f"""
             SELECT ciudad_destino, departamento_destino,
                    COUNT(*) as total,
                    SUM(CASE WHEN estatus='ENTREGADO' THEN 1 ELSE 0 END) as entregados,
@@ -1362,12 +1363,12 @@ def geo_breakdown(period_id: int, store_id: int):
                    SUM(CASE WHEN estatus IN ('RECLAME EN OFICINA','EN BODEGA DESTINO','BODEGA DESTINO','EN BODEGA ORIGEN','EN TERMINAL DESTINO') THEN 1 ELSE 0 END) as en_proceso,
                    SUM(CASE WHEN estatus NOT IN ('ENTREGADO','DEVOLUCION','RECLAME EN OFICINA','EN BODEGA DESTINO','BODEGA DESTINO','EN BODEGA ORIGEN','EN TERMINAL DESTINO') THEN 1 ELSE 0 END) as otros,
                    SUM(CASE WHEN estatus='ENTREGADO' THEN ganancia ELSE 0 END) as ganancia_total
-            FROM orders WHERE period_id=? AND store_id=?
+            FROM orders WHERE period_id=? AND store_id=? {pf_sql}
             GROUP BY ciudad_destino, departamento_destino
             ORDER BY total DESC
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
 
-        by_carrier = conn.execute("""
+        by_carrier = conn.execute(f"""
             SELECT transportadora,
                    COUNT(*) as total,
                    SUM(CASE WHEN estatus='ENTREGADO' THEN 1 ELSE 0 END) as entregados,
@@ -1377,25 +1378,25 @@ def geo_breakdown(period_id: int, store_id: int):
                    SUM(CASE WHEN estatus='ENTREGADO' THEN ganancia ELSE 0 END) as ganancia_total,
                    SUM(CASE WHEN estatus='DEVOLUCION' THEN costo_devolucion_flete ELSE 0 END) as costo_devolucion,
                    SUM(precio_flete) as flete_total
-            FROM orders WHERE period_id=? AND store_id=?
+            FROM orders WHERE period_id=? AND store_id=? {pf_sql}
             GROUP BY transportadora
             ORDER BY total DESC
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
 
         # Carrier → dept → city (flat, frontend builds hierarchy)
-        carrier_geo = conn.execute("""
+        carrier_geo = conn.execute(f"""
             SELECT transportadora, departamento_destino, ciudad_destino, estatus,
                    COUNT(*) as count,
                    SUM(ganancia) as ganancia_total,
                    SUM(costo_devolucion_flete) as costo_dev,
                    SUM(precio_flete) as flete_total
-            FROM orders WHERE period_id=? AND store_id=?
+            FROM orders WHERE period_id=? AND store_id=? {pf_sql}
             GROUP BY transportadora, departamento_destino, ciudad_destino, estatus
             ORDER BY transportadora, departamento_destino, count DESC
-        """, (period_id, store_id)).fetchall()
+        """, (period_id, store_id, *pf_params)).fetchall()
 
         total_orders = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE period_id=? AND store_id=?", (period_id, store_id)
+            f"SELECT COUNT(*) FROM orders WHERE period_id=? AND store_id=? {pf_sql}", (period_id, store_id, *pf_params)
         ).fetchone()[0]
 
     return {
