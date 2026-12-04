@@ -73,6 +73,7 @@ export default function MetaAudiencesPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [resultado, setResultado] = useState(null);
+  const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
     api.get('/stores').then(r => {
@@ -126,6 +127,30 @@ export default function MetaAudiencesPage() {
       setError(e?.response?.data?.detail || 'Error generando las audiencias.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleDownload() {
+    if (!resultado) return;
+    setDownloading(true);
+    setError('');
+    try {
+      const res = await api.get('/meta-audiences/download', {
+        params: { zip_name: resultado.zip_name },
+        responseType: 'blob',
+      });
+      const url = window.URL.createObjectURL(new Blob([res.data]));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = resultado.zip_name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (e) {
+      setError('No se pudo descargar el ZIP.');
+    } finally {
+      setDownloading(false);
     }
   }
 
@@ -237,12 +262,13 @@ export default function MetaAudiencesPage() {
             {loading ? 'Generando...' : '⚡ Generar audiencias'}
           </button>
           {resultado && (
-            <a
-              style={s.btnSecondary}
-              href={`/api/meta-audiences/download?zip_name=${encodeURIComponent(resultado.zip_name)}`}
+            <button
+              style={{ ...s.btnSecondary, ...(downloading ? s.btnDisabled : {}) }}
+              onClick={handleDownload}
+              disabled={downloading}
             >
-              📦 Descargar ZIP ({resultado.archivos.length} archivos)
-            </a>
+              📦 {downloading ? 'Descargando...' : `Descargar ZIP (${resultado.archivos.length} archivos)`}
+            </button>
           )}
         </div>
       </div>
